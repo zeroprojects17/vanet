@@ -1,0 +1,6 @@
+Model,Size_MB,Average_ms,Median_ms,P95_ms,Speedup_percent,Prediction,Confidence,Input_dtype,Output_dtype
+Original Keras FP32,11.006,126.884,119.66,170.607,0.0,AMBULANCE,98.77,float32,float32
+TFLite FP32,9.087,6.834,6.775,7.589,94.34,AMBULANCE,98.77,<class 'numpy.float32'>,<class 'numpy.float32'>
+TFLite FP16,4.589,6.933,6.892,7.751,94.24,AMBULANCE,98.76,<class 'numpy.float32'>,<class 'numpy.float32'>
+TFLite Dynamic INT8,2.556,29.189,28.408,33.93,76.26,AMBULANCE,98.85,<class 'numpy.float32'>,<class 'numpy.float32'>
+TFLite Full INT8,2.751,5.555,4.747,10.036,96.03,AMBULANCE,98.83,<class 'numpy.int8'>,<class 'numpy.int8'>

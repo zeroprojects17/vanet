@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
   getAuth,
@@ -12,7 +12,7 @@ import {
   TotpMultiFactorGenerator,
   getMultiFactorResolver
 } from 'firebase/auth';
-import { getDatabase, ref, onValue, set } from 'firebase/database';
+import { getDatabase, ref, onValue, set, update } from 'firebase/database';
 
 // Firebase config loaded from .env
 const firebaseConfig = {
@@ -40,6 +40,64 @@ const DEFAULT_DIST_M = 140.0;
 const DEFAULT_SPEED_MPS = 25.0;
 
 const CAR_OPTIONS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20];
+
+// Renders an image with optional normalized [0..1] bounding boxes overlay
+const BoundedDetectionImage = ({ src, alt, boxes, style, wrapperStyle }) => {
+  const validBoxes = Array.isArray(boxes) ? boxes : [];
+
+  return (
+    <div style={{ position: 'relative', display: 'inline-block', ...wrapperStyle }}>
+      <img src={src} alt={alt} style={{ display: 'block', ...style }} />
+      {validBoxes.map((box, i) => {
+        const xmin = Math.max(0, Math.min(1, Number(box.xmin ?? 0)));
+        const ymin = Math.max(0, Math.min(1, Number(box.ymin ?? 0)));
+        const xmax = Math.max(xmin + 0.02, Math.min(1, Number(box.xmax ?? 1)));
+        const ymax = Math.max(ymin + 0.02, Math.min(1, Number(box.ymax ?? 1)));
+        const labelText = box.label || 'Object';
+        const isEv = /amb|ev|emergency/i.test(labelText);
+        const color = isEv ? '#16a34a' : '#2563eb';
+        const scorePct = typeof box.score === 'number'
+          ? `${(box.score <= 1 ? box.score * 100 : box.score).toFixed(1)}%`
+          : '';
+
+        return (
+          <div
+            key={i}
+            style={{
+              position: 'absolute',
+              left: `${xmin * 100}%`,
+              top: `${ymin * 100}%`,
+              width: `${(xmax - xmin) * 100}%`,
+              height: `${(ymax - ymin) * 100}%`,
+              border: `2px solid ${color}`,
+              borderRadius: '3px',
+              boxSizing: 'border-box',
+              pointerEvents: 'none'
+            }}
+          >
+            <span
+              style={{
+                position: 'absolute',
+                top: '-16px',
+                left: '-2px',
+                backgroundColor: color,
+                color: '#ffffff',
+                fontSize: '9px',
+                fontWeight: 'bold',
+                padding: '1px 4px',
+                borderRadius: '3px',
+                whiteSpace: 'nowrap',
+                lineHeight: 1.2
+              }}
+            >
+              {labelText} {scorePct}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
 
 const TrafficInterface = () => {
   // Responsive viewport tracking
@@ -69,7 +127,7 @@ const TrafficInterface = () => {
   const [mfaResolver, setMfaResolver] = useState(null);
   const [loginOtp, setLoginOtp] = useState("");
 
-  // Enrollment Modal state (for linking Google Authenticator)
+  // Enrollment Modal state
   const [showMfaModal, setShowMfaModal] = useState(false);
   const [mfaEnrolled, setMfaEnrolled] = useState(false);
   const [totpSecretObj, setTotpSecretObj] = useState(null);
@@ -78,6 +136,18 @@ const TrafficInterface = () => {
   const [needsReauth, setNeedsReauth] = useState(false);
   const [mfaModalMsg, setMfaModalMsg] = useState("");
   const [mfaModalErr, setMfaModalErr] = useState("");
+
+  // Image & Video Upload Test state + Model Version ("v1" = old, "v2" = new)
+  const [uploadLane, setUploadLane] = useState(1);
+  const [modelVersion, setModelVersion] = useState("v1");
+  const [uploadedMedia, setUploadedMedia] = useState(null); // { type: 'image' | 'video', url, name }
+  const [isAutoStreamingVideo, setIsAutoStreamingVideo] = useState(false);
+  const [uploadStatusMsg, setUploadStatusMsg] = useState("");
+  const [sentFramesCount, setSentFramesCount] = useState(0);
+
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const fileInputRef = useRef(null);
 
   const [systemStatus, setSystemStatus] = useState({
     road1EV: "NO",
@@ -96,13 +166,6 @@ const TrafficInterface = () => {
       g_cross_s: 0,
       cost_j: 0,
       ga_latency_ms: 0
-    },
-    security_metrics: {
-      cipher: "ChaCha20-Poly1305",
-      tx_seq: 0,
-      rx_accepted: 0,
-      rx_rejected: 0,
-      last_enc_us: 0
     }
   });
 
@@ -139,7 +202,7 @@ const TrafficInterface = () => {
       'trafficlight1_red', 'trafficlight1_yellow', 'trafficlight1_green',
       'trafficlight2_red', 'trafficlight2_yellow', 'trafficlight2_green',
       'last_log', 'last_update',
-      'ga_metrics', 'security_metrics', 'mode', 'sim_queues', 'detection_history'
+      'ga_metrics', 'mode', 'model_version', 'sim_queues', 'detection_history'
     ];
 
     const unsubscribers = paths.map(path => {
@@ -152,6 +215,10 @@ const TrafficInterface = () => {
 
           if (path === 'mode') {
             setMode(value);
+            return;
+          }
+          if (path === 'model_version' && (value === 'v1' || value === 'v2')) {
+            setModelVersion(value);
             return;
           }
           if (path === 'sim_queues') {
@@ -187,6 +254,175 @@ const TrafficInterface = () => {
 
     return () => unsubscribers.forEach(unsub => unsub());
   }, [user]);
+
+  // Clean up object URLs on unmount or media change
+  useEffect(() => {
+    return () => {
+      if (uploadedMedia?.url) {
+        URL.revokeObjectURL(uploadedMedia.url);
+      }
+    };
+  }, [uploadedMedia]);
+
+  // Auto-stream video frames (1 frame every 1.2s while playing)
+  useEffect(() => {
+    if (!isAutoStreamingVideo || uploadedMedia?.type !== 'video') return;
+
+    const interval = setInterval(() => {
+      const vid = videoRef.current;
+      if (vid && !vid.paused && !vid.ended) {
+        captureAndSendVideoFrame();
+      } else if (vid && vid.ended) {
+        setIsAutoStreamingVideo(false);
+        setUploadStatusMsg("Video finished. Auto-stream stopped.");
+      }
+    }, 1200);
+
+    return () => clearInterval(interval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAutoStreamingVideo, uploadedMedia, uploadLane, modelVersion]);
+
+  const handleModelVersionChange = (nextVersion) => {
+    setModelVersion(nextVersion);
+    set(ref(db, 'model_version'), nextVersion);
+  };
+
+  // Instant Reset button: clears EV states, resets timers, and signals Pi 4 to abort active EV countdown
+  const handleResetEvTrigger = async () => {
+    setIsAutoStreamingVideo(false);
+    await update(ref(db, '/'), {
+      reset_ev_cycle: Date.now(),
+      road1EV: "NO",
+      road2EV: "NO",
+      road1EV_ESP: "NO",
+      road2EV_ESP: "NO",
+      road1EV_extension_request: "NO",
+      road2EV_extension_request: "NO",
+      road1EV_timer: 0,
+      road2EV_timer: 0,
+      road1EV_green_timer: 0,
+      road2EV_green_timer: 0,
+      lane1EV: "NO",
+      lane2EV: "NO",
+      lane4EV: "NO",
+      ailane1Ev: "NO",
+      ailane2Ev: "NO",
+      ailane4Ev: "NO",
+      cardLane1: "NO",
+      cardLane2: "NO",
+      cardLane4: "NO",
+      card2Lane1: "NO",
+      card2Lane2: "NO",
+      card2Lane4: "NO"
+    });
+    setSystemStatus(prev => ({
+      ...prev,
+      road1EV: "NO",
+      road2EV: "NO",
+      road1EV_ESP: "NO",
+      road2EV_ESP: "NO",
+      road1EV_green_timer: 0,
+      road2EV_green_timer: 0
+    }));
+    setUploadStatusMsg("⚡ Ambulance / EV triggers & timers reset. Ready to test immediately.");
+  };
+
+  // Handle Image or Video File Selection
+  const handleMediaFileChange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setIsAutoStreamingVideo(false);
+    setSentFramesCount(0);
+    setUploadStatusMsg("");
+
+    const isVideo = file.type.startsWith('video/');
+    const isImage = file.type.startsWith('image/');
+
+    if (!isVideo && !isImage) {
+      setUploadStatusMsg("Please select a valid image (JPG, PNG) or video (MP4, WebM) file.");
+      return;
+    }
+
+    const objectUrl = URL.createObjectURL(file);
+    setUploadedMedia({
+      type: isVideo ? 'video' : 'image',
+      url: objectUrl,
+      name: file.name
+    });
+  };
+
+  // Compress any HTMLImageElement or HTMLVideoElement to a lightweight JPEG Base64 string
+  const encodeElementToBase64 = (sourceEl, srcWidth, srcHeight) => {
+    const canvas = canvasRef.current || document.createElement('canvas');
+    const targetW = 320;
+    const scale = targetW / (srcWidth || 320);
+    const targetH = Math.max(180, Math.round((srcHeight || 240) * scale));
+
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(sourceEl, 0, 0, targetW, targetH);
+    return canvas.toDataURL('image/jpeg', 0.75);
+  };
+
+  // Push custom uploaded image/frame to Firebase for Raspberry Pi 4 TFLite inference
+  const pushMediaPayloadToFirebase = (base64Data, mediaKind) => {
+    const laneKey = uploadLane === 1 ? 'cardLane1' : uploadLane === 2 ? 'cardLane2' : 'cardLane4';
+    const payload = {
+      id: Date.now(),
+      media_type: mediaKind,
+      file_name: uploadedMedia?.name || 'uploaded_media',
+      lane: uploadLane,
+      model_version: modelVersion,
+      image_b64: base64Data,
+      timestamp: new Date().toLocaleString(),
+      status: 'pending'
+    };
+
+    set(ref(db, 'model_version'), modelVersion);
+    set(ref(db, 'custom_media_test'), payload);
+    set(ref(db, laneKey), "CUSTOM_MEDIA");
+    setSentFramesCount(prev => prev + 1);
+  };
+
+  // Send uploaded static image to Pi 4
+  const handleSendUploadedImage = () => {
+    if (!uploadedMedia || uploadedMedia.type !== 'image') return;
+    const img = new Image();
+    img.onload = () => {
+      const b64 = encodeElementToBase64(img, img.naturalWidth, img.naturalHeight);
+      pushMediaPayloadToFirebase(b64, 'image');
+      setUploadStatusMsg(
+        `Sent "${uploadedMedia.name}" to Pi 4 TFLite (${modelVersion.toUpperCase()}, Lane ${uploadLane}).`
+      );
+    };
+    img.src = uploadedMedia.url;
+  };
+
+  // Capture current frame from uploaded video and send to Pi 4
+  const captureAndSendVideoFrame = () => {
+    const vid = videoRef.current;
+    if (!vid || uploadedMedia?.type !== 'video') return;
+    if (vid.readyState < 2) {
+      setUploadStatusMsg("Video is still loading—wait a moment and try again.");
+      return;
+    }
+
+    const b64 = encodeElementToBase64(vid, vid.videoWidth, vid.videoHeight);
+    pushMediaPayloadToFirebase(b64, 'video_frame');
+    setUploadStatusMsg(
+      `Sent video frame at ${vid.currentTime.toFixed(1)}s to Pi 4 TFLite (${modelVersion.toUpperCase()}, Lane ${uploadLane}).`
+    );
+  };
+
+  const handleClearUploadedMedia = () => {
+    setIsAutoStreamingVideo(false);
+    setUploadedMedia(null);
+    setUploadStatusMsg("");
+    setSentFramesCount(0);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
 
   // Step A: Email & Password Login (triggers 2FA challenge if enrolled)
   const handleLogin = async (e) => {
@@ -346,6 +582,7 @@ const TrafficInterface = () => {
   };
 
   const triggerSimulatedEV = (laneKey) => {
+    set(ref(db, 'model_version'), modelVersion);
     set(ref(db, laneKey), "EV");
   };
 
@@ -357,7 +594,7 @@ const TrafficInterface = () => {
     );
   }
 
-  // LOGIN SCREEN (Step 1: Email/Password -> Step 2: Google Authenticator 6-Digit Code)
+  // LOGIN SCREEN
   if (!user) {
     return (
       <div style={styles.loginPage}>
@@ -577,6 +814,8 @@ const TrafficInterface = () => {
       ...styles.page,
       padding: isMobile ? '12px' : '24px'
     }}>
+      <canvas ref={canvasRef} style={{ display: 'none' }} />
+
       <div style={styles.container}>
         {/* Top Header */}
         <header style={styles.header}>
@@ -585,7 +824,7 @@ const TrafficInterface = () => {
               Traffic Control System
             </h1>
             <p style={{ margin: '4px 0 0', fontSize: isMobile ? '12px' : '13px', color: '#6b7280' }}>
-              MobileNetV2 INT8 TFLite + Constrained Multi-Objective GA + ChaCha20-Poly1305
+              MobileNetV2 INT8 TFLite + Constrained Multi-Objective GA
             </p>
           </div>
 
@@ -596,6 +835,17 @@ const TrafficInterface = () => {
             flexWrap: 'wrap',
             width: isMobile ? '100%' : 'auto'
           }}>
+            <button
+              onClick={handleResetEvTrigger}
+              style={{
+                ...styles.resetBtn,
+                padding: isMobile ? '8px 12px' : '10px 15px',
+                fontSize: isMobile ? '12px' : '13px'
+              }}
+            >
+              ⚡ Reset EV & Lights
+            </button>
+
             <button
               onClick={handleToggleMode}
               style={{
@@ -645,7 +895,7 @@ const TrafficInterface = () => {
           </div>
         </header>
 
-        {/* Google Authenticator Enrollment / Management Modal */}
+        {/* Google Authenticator Modal */}
         {showMfaModal && (
           <div style={styles.modalBackdrop}>
             <div style={styles.modalCard}>
@@ -764,7 +1014,7 @@ const TrafficInterface = () => {
           gridTemplateColumns: isDesktop ? '1fr 1fr' : '1fr',
           gap: isMobile ? '16px' : '24px'
         }}>
-          {/* LEFT COLUMN: Traffic Lights, System Status & AI Vision Detection Results */}
+          {/* LEFT COLUMN: Traffic Lights, System Status & AI Vision Detection + Image/Video Upload */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: isMobile ? '16px' : '20px', minWidth: 0 }}>
             <div style={{
               ...styles.lightsRow,
@@ -807,24 +1057,170 @@ const TrafficInterface = () => {
               </div>
             </div>
 
-            {/* Live AI Vision Test Image & Classification Results (Synced from Pi 4) */}
+            {/* AI Vision Detection + Custom Image & Video Upload Tester */}
             <div style={{ ...styles.panel, padding: isMobile ? '14px' : '20px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '6px' }}>
                 <h2 style={{ ...styles.panelTitle, margin: 0 }}>AI Vision Detection (Pi 4 TFLite)</h2>
-                <span style={styles.gaBadge}>MobileNetV2_INT8</span>
+                <span style={styles.gaBadge}>
+                  {modelVersion === 'v2' ? 'Model v2 (New)' : 'Model v1 (Old)'}
+                </span>
               </div>
 
+              {/* Upload Image or Video Box */}
+              <div style={styles.uploadBox}>
+                <div style={{ fontSize: '13px', fontWeight: 'bold', color: '#111827', marginBottom: '8px' }}>
+                  Upload Image or Video to Test AI Detection
+                </div>
+
+                <div style={{
+                  display: 'grid',
+                  gridTemplateColumns: isMobile ? '1fr' : '155px 155px 1fr',
+                  gap: '8px',
+                  alignItems: 'center'
+                }}>
+                  <select
+                    style={styles.select}
+                    value={uploadLane}
+                    onChange={(e) => setUploadLane(Number(e.target.value))}
+                  >
+                    <option value={1}>Road 1 — Lane 1</option>
+                    <option value={2}>Road 1 — Lane 2</option>
+                    <option value={4}>Road 2 — Lane 4</option>
+                  </select>
+
+                  <select
+                    style={styles.select}
+                    value={modelVersion}
+                    onChange={(e) => handleModelVersionChange(e.target.value)}
+                  >
+                    <option value="v1">Model v1 (Image Detection)</option>
+                    <option value="v2">Model v2 (Object Detection)</option>
+                  </select>
+
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*,video/*"
+                    onChange={handleMediaFileChange}
+                    style={styles.fileInput}
+                  />
+                </div>
+
+                {/* Preview & Test Buttons for Uploaded Image or Video */}
+                {uploadedMedia && (
+                  <div style={{ marginTop: '12px' }}>
+                    {uploadedMedia.type === 'image' ? (
+                      <div>
+                        <img
+                          src={uploadedMedia.url}
+                          alt="Uploaded Test"
+                          style={styles.uploadedMediaPreview}
+                        />
+                        <div style={{ display: 'flex', gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            onClick={handleSendUploadedImage}
+                            style={{ ...styles.simBtn, flex: 1 }}
+                          >
+                            📤 Send Image to Pi 4 TFLite ({modelVersion.toUpperCase()})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleClearUploadedMedia}
+                            style={styles.carBtn}
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <video
+                          ref={videoRef}
+                          src={uploadedMedia.url}
+                          controls
+                          playsInline
+                          muted
+                          onPause={() => setIsAutoStreamingVideo(false)}
+                          style={styles.uploadedMediaPreview}
+                        />
+                        <div style={{
+                          display: 'grid',
+                          gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr auto',
+                          gap: '8px',
+                          marginTop: '8px'
+                        }}>
+                          <button
+                            type="button"
+                            onClick={captureAndSendVideoFrame}
+                            style={styles.simBtn}
+                          >
+                            📸 Test Current Frame ({modelVersion.toUpperCase()})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = !isAutoStreamingVideo;
+                              setIsAutoStreamingVideo(next);
+                              if (next && videoRef.current?.paused) {
+                                videoRef.current.play();
+                              }
+                            }}
+                            style={{
+                              ...styles.simBtn,
+                              backgroundColor: isAutoStreamingVideo ? '#dc2626' : '#059669',
+                              borderColor: isAutoStreamingVideo ? '#b91c1c' : '#047857'
+                            }}
+                          >
+                            {isAutoStreamingVideo ? '⏹ Stop Video Stream' : '▶ Auto-Test Video (1 FPS)'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleClearUploadedMedia}
+                            style={styles.carBtn}
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {uploadStatusMsg && (
+                      <div style={{
+                        marginTop: '8px',
+                        fontSize: '12px',
+                        color: '#166534',
+                        backgroundColor: '#dcfce7',
+                        border: '1px solid #86efac',
+                        borderRadius: '6px',
+                        padding: '6px 10px'
+                      }}>
+                        {uploadStatusMsg} {sentFramesCount > 0 ? `(Frames sent: ${sentFramesCount})` : ''}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Latest Classified Output from Pi 4 */}
               {latestDetection ? (
-                <div>
+                <div style={{ marginTop: '12px' }}>
                   <div style={styles.aiResultCard}>
                     {latestDetection.image_b64 && (
-                      <img
+                      <BoundedDetectionImage
                         src={latestDetection.image_b64}
                         alt="Latest AI Trigger Frame"
+                        boxes={latestDetection.boxes}
+                        wrapperStyle={{
+                          width: isMobile ? '100%' : '150px',
+                          height: isMobile ? '165px' : '110px',
+                          borderRadius: '8px',
+                          overflow: 'visible'
+                        }}
                         style={{
                           ...styles.aiPreviewImg,
-                          width: isMobile ? '100%' : '150px',
-                          height: isMobile ? '165px' : '110px'
+                          width: '100%',
+                          height: '100%'
                         }}
                       />
                     )}
@@ -850,6 +1246,17 @@ const TrafficInterface = () => {
                       <div style={styles.aiMetaGrid}>
                         <div><strong>Confidence:</strong> {latestDetection.accuracy}</div>
                         <div><strong>Latency:</strong> {latestDetection.latency}</div>
+                        <div style={{ gridColumn: '1 / -1', color: '#4b5563', fontSize: '12px' }}>
+                          <strong>Model:</strong> {latestDetection.model || modelVersion.toUpperCase()}
+                        </div>
+                        {Array.isArray(latestDetection.boxes) && latestDetection.boxes.length > 0 && (
+                          <div style={{ gridColumn: '1 / -1', color: '#1f2937', fontSize: '12px' }}>
+                            <strong>Boxes ({latestDetection.boxes.length}):</strong>{' '}
+                            {latestDetection.boxes
+                              .map(b => `${b.label || 'Obj'} (${((b.score <= 1 ? b.score * 100 : b.score) || 0).toFixed(1)}%)`)
+                              .join(', ')}
+                          </div>
+                        )}
                         <div style={{ gridColumn: '1 / -1', color: '#6b7280', fontSize: '12px' }}>
                           <strong>Time:</strong> {latestDetection.timestamp}
                         </div>
@@ -866,7 +1273,8 @@ const TrafficInterface = () => {
                         {detectionHistory.slice(1, 5).map((item, idx) => (
                           <div key={item.id || idx} style={styles.historyRow}>
                             <span>
-                              <strong>Lane {item.lane}</strong> • {item.accuracy} • {item.latency}
+                              <strong>Lane {item.lane}</strong> • {item.model_version ? item.model_version.toUpperCase() : ''} • {item.accuracy} • {item.latency}
+                              {Array.isArray(item.boxes) && item.boxes.length > 0 ? ` • ${item.boxes.length} box(es)` : ''}
                             </span>
                             <span style={{
                               fontWeight: 'bold',
@@ -881,14 +1289,14 @@ const TrafficInterface = () => {
                   )}
                 </div>
               ) : (
-                <div style={styles.emptyBox}>
-                  No AI detection image triggered yet. Tap <strong>Test EV Lane 1 / 2 / 4</strong> to run TFLite inference on the Pi 4 and view the classified image here.
+                <div style={{ ...styles.emptyBox, marginTop: '12px' }}>
+                  No AI detection image triggered yet. Select <strong>Model v1</strong> or <strong>Model v2</strong>, upload an image/video above, or tap <strong>Test EV Lane 1 / 2 / 4</strong> to run TFLite inference on the Pi 4.
                 </div>
               )}
             </div>
           </div>
 
-          {/* RIGHT COLUMN: Queue Simulator + GA Calculation + Security */}
+          {/* RIGHT COLUMN: Queue Simulator + GA Calculation */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: isMobile ? '16px' : '20px', minWidth: 0 }}>
             {/* 1. Traffic Queue Simulator */}
             <div style={{ ...styles.panel, padding: isMobile ? '14px' : '20px' }}>
@@ -1026,34 +1434,6 @@ const TrafficInterface = () => {
                   <span>L_EV: <strong>{lEv}</strong> | L_Cross: <strong>{lCross}</strong></span>
                   <span>t_req: <strong>{tReq.toFixed(1)}s</strong> | D_EV: <strong>{estDelayEv.toFixed(1)}s</strong></span>
                 </div>
-              </div>
-            </div>
-
-            {/* 3. ChaCha20-Poly1305 Security Panel */}
-            <div style={{ ...styles.panel, padding: isMobile ? '14px' : '20px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <h2 style={{ ...styles.panelTitle, margin: 0 }}>V2X Security (ChaCha20-Poly1305)</h2>
-                <span style={{
-                  ...styles.badge,
-                  backgroundColor: '#dcfce7',
-                  color: '#166534',
-                  border: '1px solid #86efac'
-                }}>
-                  AEAD ACTIVE
-                </span>
-              </div>
-              <div style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
-                gap: '8px',
-                marginTop: '12px',
-                fontSize: '13px',
-                color: '#374151'
-              }}>
-                <span>TX Seq: <strong>#{systemStatus.security_metrics?.tx_seq || 0}</strong></span>
-                <span>Enc Latency: <strong>{systemStatus.security_metrics?.last_enc_us || 0} µs</strong></span>
-                <span>Rejected: <strong style={{ color: '#dc2626' }}>{systemStatus.security_metrics?.rx_rejected || 0}</strong></span>
               </div>
             </div>
           </div>
@@ -1214,6 +1594,14 @@ const styles = {
     marginBottom: '20px',
     borderBottom: '1px solid #e5e7eb'
   },
+  resetBtn: {
+    borderRadius: '6px',
+    border: '1px solid #b91c1c',
+    backgroundColor: '#dc2626',
+    color: '#ffffff',
+    fontWeight: 'bold',
+    cursor: 'pointer'
+  },
   modeBtn: {
     borderRadius: '6px',
     border: 'none',
@@ -1326,6 +1714,32 @@ const styles = {
     borderRadius: '6px',
     fontSize: '13px',
     border: '1px solid #d1d5db'
+  },
+  uploadBox: {
+    backgroundColor: '#ffffff',
+    border: '1px solid #d1d5db',
+    borderRadius: '10px',
+    padding: '12px'
+  },
+  fileInput: {
+    width: '100%',
+    minWidth: 0,
+    boxSizing: 'border-box',
+    padding: '6px 8px',
+    borderRadius: '6px',
+    border: '1px solid #d1d5db',
+    backgroundColor: '#f9fafb',
+    fontSize: '12px',
+    color: '#374151'
+  },
+  uploadedMediaPreview: {
+    width: '100%',
+    maxHeight: '220px',
+    objectFit: 'contain',
+    backgroundColor: '#111827',
+    borderRadius: '8px',
+    border: '1px solid #d1d5db',
+    display: 'block'
   },
   aiResultCard: {
     backgroundColor: '#ffffff',
