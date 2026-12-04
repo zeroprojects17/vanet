@@ -137,7 +137,8 @@ const TrafficInterface = () => {
   const [mfaModalMsg, setMfaModalMsg] = useState("");
   const [mfaModalErr, setMfaModalErr] = useState("");
 
-  // Image & Video Upload Test state + Model Version ("v1" = old, "v2" = new)
+  // Backend Mode ("pi" | "laptop"), Image & Video Upload Test state + Model Version ("v1" = old, "v2" = new)
+  const [backendMode, setBackendMode] = useState("pi");
   const [uploadLane, setUploadLane] = useState(1);
   const [modelVersion, setModelVersion] = useState("v1");
   const [uploadedMedia, setUploadedMedia] = useState(null); // { type: 'image' | 'video', url, name }
@@ -202,7 +203,7 @@ const TrafficInterface = () => {
       'trafficlight1_red', 'trafficlight1_yellow', 'trafficlight1_green',
       'trafficlight2_red', 'trafficlight2_yellow', 'trafficlight2_green',
       'last_log', 'last_update',
-      'ga_metrics', 'mode', 'model_version', 'sim_queues', 'detection_history'
+      'ga_metrics', 'mode', 'backend_mode', 'model_version', 'sim_queues', 'detection_history'
     ];
 
     const unsubscribers = paths.map(path => {
@@ -215,6 +216,10 @@ const TrafficInterface = () => {
 
           if (path === 'mode') {
             setMode(value);
+            return;
+          }
+          if (path === 'backend_mode' && (value === 'pi' || value === 'laptop')) {
+            setBackendMode(value);
             return;
           }
           if (path === 'model_version' && (value === 'v1' || value === 'v2')) {
@@ -280,14 +285,19 @@ const TrafficInterface = () => {
 
     return () => clearInterval(interval);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAutoStreamingVideo, uploadedMedia, uploadLane, modelVersion]);
+  }, [isAutoStreamingVideo, uploadedMedia, uploadLane, modelVersion, backendMode]);
+
+  const handleBackendModeChange = (nextBackend) => {
+    setBackendMode(nextBackend);
+    set(ref(db, 'backend_mode'), nextBackend);
+  };
 
   const handleModelVersionChange = (nextVersion) => {
     setModelVersion(nextVersion);
     set(ref(db, 'model_version'), nextVersion);
   };
 
-  // Instant Reset button: clears EV states, resets timers, and signals Pi 4 to abort active EV countdown
+  // Instant Reset button: clears EV states, resets timers, and signals active backend to abort EV countdown
   const handleResetEvTrigger = async () => {
     setIsAutoStreamingVideo(false);
     await update(ref(db, '/'), {
@@ -366,11 +376,12 @@ const TrafficInterface = () => {
     return canvas.toDataURL('image/jpeg', 0.75);
   };
 
-  // Push custom uploaded image/frame to Firebase for Raspberry Pi 4 TFLite inference
+  // Push custom uploaded image/frame to Firebase for Pi 4 or Laptop TFLite inference
   const pushMediaPayloadToFirebase = (base64Data, mediaKind) => {
     const laneKey = uploadLane === 1 ? 'cardLane1' : uploadLane === 2 ? 'cardLane2' : 'cardLane4';
     const payload = {
       id: Date.now(),
+      backend_mode: backendMode,
       media_type: mediaKind,
       file_name: uploadedMedia?.name || 'uploaded_media',
       lane: uploadLane,
@@ -380,13 +391,14 @@ const TrafficInterface = () => {
       status: 'pending'
     };
 
+    set(ref(db, 'backend_mode'), backendMode);
     set(ref(db, 'model_version'), modelVersion);
     set(ref(db, 'custom_media_test'), payload);
     set(ref(db, laneKey), "CUSTOM_MEDIA");
     setSentFramesCount(prev => prev + 1);
   };
 
-  // Send uploaded static image to Pi 4
+  // Send uploaded static image to active backend
   const handleSendUploadedImage = () => {
     if (!uploadedMedia || uploadedMedia.type !== 'image') return;
     const img = new Image();
@@ -394,13 +406,13 @@ const TrafficInterface = () => {
       const b64 = encodeElementToBase64(img, img.naturalWidth, img.naturalHeight);
       pushMediaPayloadToFirebase(b64, 'image');
       setUploadStatusMsg(
-        `Sent "${uploadedMedia.name}" to Pi 4 TFLite (${modelVersion.toUpperCase()}, Lane ${uploadLane}).`
+        `Sent "${uploadedMedia.name}" to ${backendMode === 'laptop' ? 'Laptop' : 'Pi 4'} TFLite (${modelVersion.toUpperCase()}, Lane ${uploadLane}).`
       );
     };
     img.src = uploadedMedia.url;
   };
 
-  // Capture current frame from uploaded video and send to Pi 4
+  // Capture current frame from uploaded video and send to active backend
   const captureAndSendVideoFrame = () => {
     const vid = videoRef.current;
     if (!vid || uploadedMedia?.type !== 'video') return;
@@ -412,7 +424,7 @@ const TrafficInterface = () => {
     const b64 = encodeElementToBase64(vid, vid.videoWidth, vid.videoHeight);
     pushMediaPayloadToFirebase(b64, 'video_frame');
     setUploadStatusMsg(
-      `Sent video frame at ${vid.currentTime.toFixed(1)}s to Pi 4 TFLite (${modelVersion.toUpperCase()}, Lane ${uploadLane}).`
+      `Sent video frame at ${vid.currentTime.toFixed(1)}s to ${backendMode === 'laptop' ? 'Laptop' : 'Pi 4'} TFLite (${modelVersion.toUpperCase()}, Lane ${uploadLane}).`
     );
   };
 
@@ -582,6 +594,7 @@ const TrafficInterface = () => {
   };
 
   const triggerSimulatedEV = (laneKey) => {
+    set(ref(db, 'backend_mode'), backendMode);
     set(ref(db, 'model_version'), modelVersion);
     set(ref(db, laneKey), "EV");
   };
@@ -1060,9 +1073,11 @@ const TrafficInterface = () => {
             {/* AI Vision Detection + Custom Image & Video Upload Tester */}
             <div style={{ ...styles.panel, padding: isMobile ? '14px' : '20px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '6px' }}>
-                <h2 style={{ ...styles.panelTitle, margin: 0 }}>AI Vision Detection (Pi 4 TFLite)</h2>
+                <h2 style={{ ...styles.panelTitle, margin: 0 }}>
+                  AI Vision Detection ({backendMode === 'laptop' ? 'Laptop Backend' : 'Pi 4 TFLite'})
+                </h2>
                 <span style={styles.gaBadge}>
-                  {modelVersion === 'v2' ? 'Model v2 (New)' : 'Model v1 (Old)'}
+                  {backendMode === 'laptop' ? 'Laptop Mode' : 'Pi Mode'} | {modelVersion === 'v2' ? 'Model v2 (New)' : 'Model v1 (Old)'}
                 </span>
               </div>
 
@@ -1074,10 +1089,19 @@ const TrafficInterface = () => {
 
                 <div style={{
                   display: 'grid',
-                  gridTemplateColumns: isMobile ? '1fr' : '155px 155px 1fr',
+                  gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, minmax(0, 1fr))',
                   gap: '8px',
                   alignItems: 'center'
                 }}>
+                  <select
+                    style={styles.select}
+                    value={backendMode}
+                    onChange={(e) => handleBackendModeChange(e.target.value)}
+                  >
+                    <option value="pi">Pi Mode (Pi 4)</option>
+                    <option value="laptop">Laptop Mode</option>
+                  </select>
+
                   <select
                     style={styles.select}
                     value={uploadLane}
@@ -1122,7 +1146,7 @@ const TrafficInterface = () => {
                             onClick={handleSendUploadedImage}
                             style={{ ...styles.simBtn, flex: 1 }}
                           >
-                            📤 Send Image to Pi 4 TFLite ({modelVersion.toUpperCase()})
+                            📤 Send Image to {backendMode === 'laptop' ? 'Laptop' : 'Pi 4'} TFLite ({modelVersion.toUpperCase()})
                           </button>
                           <button
                             type="button"
@@ -1202,7 +1226,7 @@ const TrafficInterface = () => {
                 )}
               </div>
 
-              {/* Latest Classified Output from Pi 4 */}
+              {/* Latest Classified Output from Pi 4 / Laptop */}
               {latestDetection ? (
                 <div style={{ marginTop: '12px' }}>
                   <div style={styles.aiResultCard}>
@@ -1290,7 +1314,7 @@ const TrafficInterface = () => {
                 </div>
               ) : (
                 <div style={{ ...styles.emptyBox, marginTop: '12px' }}>
-                  No AI detection image triggered yet. Select <strong>Model v1</strong> or <strong>Model v2</strong>, upload an image/video above, or tap <strong>Test EV Lane 1 / 2 / 4</strong> to run TFLite inference on the Pi 4.
+                  No AI detection image triggered yet. Select <strong>Pi Mode</strong> or <strong>Laptop Mode</strong>, choose <strong>Model v1</strong> or <strong>Model v2</strong>, upload an image/video above, or tap <strong>Test EV Lane 1 / 2 / 4</strong> to run TFLite inference.
                 </div>
               )}
             </div>
